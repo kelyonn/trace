@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type { Requester } from "../lib/api";
 import type { AuthState } from "../hooks/useAuth";
 import { formatNumber } from "../lib/format";
@@ -7,16 +7,38 @@ import type { StatusPayload } from "../lib/api";
 export type SourceItem = {
   id: string;
   name: string;
-  kind: "demo" | "files" | "postgres" | "mysql" | "sqlite" | "trino";
+  kind: "demo" | "files" | "postgres" | "mysql" | "sqlite" | "trino" | "duckdb";
   kindLabel: string;
   builtin: boolean;
   requiresAuth: boolean;
   status: "connected" | "auth_required" | "error" | "available";
   error: string | null;
   config: Record<string, unknown>;
+  dataset: string | null;
+  description: string | null;
+  isDefault: boolean;
+  connection: { open: boolean; inflight: number; lastUsed: string | null };
+  updatedAt: string | null;
 };
 
-type Kind = "postgres" | "mysql" | "sqlite" | "trino";
+type Kind = "postgres" | "mysql" | "sqlite" | "trino" | "duckdb";
+
+type Scale = "small" | "medium" | "large" | "xl";
+type DatasetItem = {
+  key: string;
+  name: string;
+  domain: string;
+  description: string;
+  unit: string;
+  sourceId: string;
+  scales: { scale: Scale; rows: number }[];
+  generated: { scale: Scale; generatedAt: string; durationMs: number; totalRows: number; bytes: number; tables: { name: string; rows: number }[] } | null;
+  job: { status: "running" | "done" | "failed"; progress: number; step: string; scale: Scale; error?: string } | null;
+};
+
+const SCALE_LABEL: Record<Scale, string> = { small: "Small", medium: "Medium", large: "Large", xl: "XL" };
+const compact = (n: number) => (n >= 1e9 ? `${(n / 1e9).toFixed(1)}B` : n >= 1e6 ? `${+(n / 1e6).toFixed(n >= 1e7 ? 0 : 1)}M` : n >= 1e3 ? `${Math.round(n / 1e3)}k` : String(n));
+const bytesLabel = (b: number) => (b >= 1e9 ? `${(b / 1e9).toFixed(1)} GB` : `${Math.round(b / 1e6)} MB`);
 
 type Props = {
   request: Requester;
@@ -27,6 +49,8 @@ type Props = {
   onChanged: () => void;
   onUploaded: (table: string) => void;
   onToast: (kind: "ok" | "bad" | "info", text: string) => void;
+  canManage: boolean;
+  accountsOn: boolean;
   apiKey: string;
   role: string;
   authState: AuthState;
@@ -55,6 +79,7 @@ const FIELDS: Record<Kind, { key: string; label: string; placeholder?: string; t
     { key: "password", label: "Password", type: "password" }
   ],
   sqlite: [{ key: "path", label: "Path to the .sqlite / .db file on the API server", placeholder: "/data/warehouse.sqlite", wide: true }],
+  duckdb: [{ key: "path", label: "Path to the .duckdb file on the API server (opened read-only)", placeholder: "/data/warehouse.duckdb", wide: true }],
   trino: [
     { key: "url", label: "Coordinator URL", placeholder: "http://localhost:8080", wide: true },
     { key: "catalog", label: "Catalog", placeholder: "hive" },
@@ -67,6 +92,7 @@ const KIND_LABEL: Record<Kind, string> = {
   postgres: "PostgreSQL",
   mysql: "MySQL / MariaDB",
   sqlite: "SQLite file",
+  duckdb: "DuckDB file",
   trino: "Trino"
 };
 
@@ -75,7 +101,8 @@ const describe = (s: SourceItem) => {
   if (s.kind === "demo") return "Synthetic retail data in an embedded Postgres";
   if (s.kind === "files") return "CSV and JSON uploads, stored as tables";
   if (c.connectionString) return String(c.connectionString);
-  if (s.kind === "sqlite") return String(c.path ?? "");
+  if (s.dataset) return `${compact(Number(c.rows ?? 0))} rows generated · ${s.description ?? ""}`;
+  if (s.kind === "sqlite" || s.kind === "duckdb") return String(c.path ?? "");
   if (s.kind === "trino") return `${c.url} · ${c.catalog}.${c.schema}`;
   return [c.user ? `${c.user}@` : "", c.host ?? "", c.port ? `:${c.port}` : "", c.database ? `/${c.database}` : ""].join("");
 };
@@ -90,6 +117,107 @@ const SourcesView = (p: Props) => {
   const [over, setOver] = useState(false);
   const [uploaded, setUploaded] = useState<{ table: string; rows: number; columns: { name: string; type: string }[] }[]>([]);
   const fileRef = useRef<HTMLInputElement | null>(null);
+  const [editing, setEditing] = useState<SourceItem | null>(null);
+  const [datasets, setDatasets] = useState<DatasetItem[]>([]);
+  const [scaleFor, setScaleFor] = useState<Record<string, Scale>>({});
+  const request = p.request;
+  const onChanged = p.onChanged;
+  const lastDone = useRef<Record<string, string>>({});
+
+  const loadDatasets = useCallback(async () => {
+    try {
+      const r = await request<{ items: DatasetItem[] }>("/datasets");
+      setDatasets(r.items);
+      // A build just finished: the new source needs to appear in the list.
+      let finished = false;
+      for (const d of r.items) {
+        const stamp = d.generated?.generatedAt ?? "";
+        if (lastDone.current[d.key] !== undefined && lastDone.current[d.key] !== stamp) finished = true;
+        lastDone.current[d.key] = stamp;
+      }
+      if (finished) onChanged();
+    } catch {
+      /* the list is optional */
+    }
+  }, [request, onChanged]);
+
+  useEffect(() => {
+    void loadDatasets();
+  }, [loadDatasets]);
+
+  const building = datasets.some((d) => d.job?.status === "running");
+  useEffect(() => {
+    if (!building) return;
+    const t = setInterval(() => void loadDatasets(), 1500);
+    return () => clearInterval(t);
+  }, [building, loadDatasets]);
+
+  const generate = async (d: DatasetItem) => {
+    const scale = scaleFor[d.key] ?? d.generated?.scale ?? "small";
+    const rows = d.scales.find((x) => x.scale === scale)?.rows ?? 0;
+    if (d.generated && !window.confirm(`Regenerate ${d.name} at ${SCALE_LABEL[scale]} (${compact(rows)} ${d.unit})? The current copy keeps serving queries until the new one is ready.`)) return;
+    try {
+      await request(`/datasets/${d.key}/generate`, { body: { scale, activate: true } });
+      p.onToast("info", `Generating ${d.name}: ${compact(rows)} ${d.unit}`);
+      await loadDatasets();
+    } catch (err) {
+      p.onToast("bad", err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const deleteDataset = async (d: DatasetItem) => {
+    if (!window.confirm(`Delete the generated ${d.name} database? You can generate it again later.`)) return;
+    try {
+      await request(`/datasets/${d.key}`, { method: "DELETE" });
+      p.onToast("ok", `Deleted ${d.name}`);
+      await loadDatasets();
+      p.onChanged();
+    } catch (err) {
+      p.onToast("bad", err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const reconnect = async (s: SourceItem) => {
+    setBusy(`re:${s.id}`);
+    try {
+      const r = await request<{ ms: number }>(`/data-sources/${s.id}/reconnect`, { body: {} });
+      p.onToast("ok", `Reconnected to ${s.name} in ${r.ms} ms`);
+      p.onChanged();
+    } catch (err) {
+      p.onToast("bad", err instanceof Error ? err.message : String(err));
+      p.onChanged();
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const makeDefault = async (s: SourceItem) => {
+    try {
+      await request(`/data-sources/${s.id}/activate`, { body: { makeDefault: true } });
+      p.onToast("ok", `${s.name} is now the default for everyone`);
+      p.onChanged();
+    } catch (err) {
+      p.onToast("bad", err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const startEdit = (s: SourceItem) => {
+    setEditing(s);
+    setKind(s.kind as Kind);
+    setName(s.name);
+    const f: Record<string, string> = {};
+    for (const [k, v] of Object.entries(s.config)) if (typeof v === "string" || typeof v === "number") f[k] = String(v);
+    setForm(f);
+    setSsl(!!s.config.ssl);
+    setTest(null);
+  };
+
+  const cancelEdit = () => {
+    setEditing(null);
+    setForm({});
+    setName("");
+    setTest(null);
+  };
 
   const config = () => {
     const out: Record<string, unknown> = {};
@@ -106,8 +234,8 @@ const SourcesView = (p: Props) => {
     setBusy("test");
     setTest(null);
     try {
-      const r = await p.request<{ ok: boolean; tables?: number; error?: string }>("/data-sources/test", { body: { kind, config: config() } });
-      setTest(r.ok ? { ok: true, text: `Connected · ${r.tables} tables visible` } : { ok: false, text: r.error ?? "Connection failed" });
+      const r = await p.request<{ ok: boolean; tables?: number; ms?: number; error?: string }>("/data-sources/test", { body: { kind, config: config(), id: editing?.id } });
+      setTest(r.ok ? { ok: true, text: `Connected in ${r.ms ?? "?"} ms · ${r.tables} tables visible` } : { ok: false, text: r.error ?? "Connection failed" });
     } catch (err) {
       setTest({ ok: false, text: err instanceof Error ? err.message : String(err) });
     } finally {
@@ -119,8 +247,14 @@ const SourcesView = (p: Props) => {
     setBusy("save");
     setTest(null);
     try {
-      await p.request("/data-sources", { body: { name: name || KIND_LABEL[kind], kind, config: config(), activate: true } });
-      p.onToast("ok", `Connected to ${name || KIND_LABEL[kind]}`);
+      if (editing) {
+        await p.request(`/data-sources/${editing.id}`, { method: "PATCH", body: { name: name || editing.name, config: config() } });
+        p.onToast("ok", `Saved ${name || editing.name}`);
+        setEditing(null);
+      } else {
+        await p.request("/data-sources", { body: { name: name || KIND_LABEL[kind], kind, config: config(), activate: true } });
+        p.onToast("ok", `Connected to ${name || KIND_LABEL[kind]}`);
+      }
       setForm({});
       setName("");
       p.onChanged();
@@ -170,7 +304,7 @@ const SourcesView = (p: Props) => {
       <div className="page-head">
         <div>
           <h1>Sources</h1>
-          <p>Connect any database or upload a file. Switching sources re-derives the model, overview and cube.</p>
+          <p>Connect any database, generate an enterprise-scale dataset, or upload a file. Switching sources re-derives the model, overview and cube{p.accountsOn ? " for you; others keep their own choice" : ""}.</p>
         </div>
       </div>
 
@@ -190,7 +324,11 @@ const SourcesView = (p: Props) => {
                   <div key={s.id} className={active ? "source-row active" : "source-row"}>
                     <span className={s.status === "error" ? "dot bad" : active ? "dot ok" : "dot"} />
                     <div style={{ minWidth: 0 }}>
-                      <div className="source-name">{s.name}</div>
+                      <div className="source-name">
+                        {s.name}
+                        {s.isDefault ? <span className="pill" style={{ marginLeft: 8 }}>default</span> : null}
+                        {s.dataset ? <span className="pill accent" style={{ marginLeft: 8 }}>generated</span> : null}
+                      </div>
                       <div className="source-meta">
                         {s.kindLabel} · {describe(s)}
                       </div>
@@ -212,10 +350,25 @@ const SourcesView = (p: Props) => {
                           {s.requiresAuth ? "Sign in & use" : "Use"}
                         </button>
                       ) : null}
-                      {!s.builtin ? (
-                        <button type="button" className="btn" onClick={() => void remove(s)} aria-label={`Remove ${s.name}`}>
-                          Remove
+                      {p.canManage && !["demo", "files"].includes(s.kind) ? (
+                        <button type="button" className="btn" disabled={busy === `re:${s.id}`} onClick={() => void reconnect(s)} title="Drop the pooled connection and reconnect">
+                          {busy === `re:${s.id}` ? <span className="spinner" /> : null} Reconnect
                         </button>
+                      ) : null}
+                      {p.canManage && p.accountsOn && !s.isDefault ? (
+                        <button type="button" className="btn" onClick={() => void makeDefault(s)} title="New and signed-out visitors start here">
+                          Make default
+                        </button>
+                      ) : null}
+                      {p.canManage && !s.builtin ? (
+                        <>
+                          <button type="button" className="btn" onClick={() => startEdit(s)}>
+                            Edit
+                          </button>
+                          <button type="button" className="btn" onClick={() => void remove(s)} aria-label={`Remove ${s.name}`}>
+                            Remove
+                          </button>
+                        </>
                       ) : null}
                     </div>
                   </div>
@@ -230,6 +383,94 @@ const SourcesView = (p: Props) => {
             ) : null}
           </section>
 
+          <section className="card">
+            <div className="card-header">
+              <div>
+                <h2>Enterprise datasets</h2>
+                <p className="card-sub">
+                  Generate a realistic warehouse in seconds, up to tens of millions of rows. Each one is a relational star or snowflake schema; Trace models it automatically.
+                </p>
+              </div>
+            </div>
+            <div className="dataset-list">
+              {datasets.map((d) => {
+                const scale = scaleFor[d.key] ?? d.generated?.scale ?? "small";
+                const job = d.job?.status === "running" ? d.job : null;
+                const failed = d.job?.status === "failed" ? d.job : null;
+                const active = d.sourceId === p.activeSourceId;
+                return (
+                  <div key={d.key} className="dataset">
+                    <div className="dataset-head">
+                      <div style={{ minWidth: 0 }}>
+                        <div className="source-name">
+                          {d.name} <span className="pill">{d.domain}</span>
+                        </div>
+                        <div className="source-meta">{d.description}</div>
+                      </div>
+                      {d.generated ? (
+                        <div className="dataset-stats">
+                          <b>{compact(d.generated.totalRows)}</b> rows · {d.generated.tables.length} tables · {bytesLabel(d.generated.bytes)}
+                        </div>
+                      ) : null}
+                    </div>
+                    {job ? (
+                      <div className="progress" role="progressbar" aria-valuenow={Math.round(job.progress * 100)} aria-valuemin={0} aria-valuemax={100}>
+                        <div className="progress-bar" style={{ width: `${Math.max(3, job.progress * 100)}%` }} />
+                        <span>
+                          {Math.round(job.progress * 100)}% · {job.step}
+                        </span>
+                      </div>
+                    ) : (
+                      <div className="dataset-actions">
+                        {p.canManage ? (
+                          <>
+                            <div className="seg" role="group" aria-label={`Size of ${d.name}`}>
+                              {d.scales.map((x) => (
+                                <button key={x.scale} type="button" className={scale === x.scale ? "on" : ""} onClick={() => setScaleFor((m) => ({ ...m, [d.key]: x.scale }))} title={`${x.rows.toLocaleString("en-US")} ${d.unit}`}>
+                                  {SCALE_LABEL[x.scale]} · {compact(x.rows)}
+                                </button>
+                              ))}
+                            </div>
+                            <button type="button" className="button ghost" disabled={building} onClick={() => void generate(d)}>
+                              {d.generated ? "Regenerate" : "Generate"}
+                            </button>
+                          </>
+                        ) : null}
+                        {d.generated && !active ? (
+                          <button
+                            type="button"
+                            className="button"
+                            onClick={async () => {
+                              setBusy(d.sourceId);
+                              await p.onActivate(d.sourceId);
+                              setBusy(null);
+                            }}
+                          >
+                            Use
+                          </button>
+                        ) : null}
+                        {active ? <span className="pill ok">in use</span> : null}
+                        {d.generated && p.canManage ? (
+                          <button type="button" className="btn" onClick={() => void deleteDataset(d)}>
+                            Delete
+                          </button>
+                        ) : null}
+                      </div>
+                    )}
+                    {failed ? <p className="test-result bad">Generation failed: {failed.error}</p> : null}
+                    {d.generated && !job ? (
+                      <p className="muted small">
+                        {SCALE_LABEL[d.generated.scale]} build, generated in {(d.generated.durationMs / 1000).toFixed(1)} s ·{" "}
+                        {d.generated.tables.slice().sort((a, b) => b.rows - a.rows).slice(0, 3).map((t) => `${t.name} ${compact(t.rows)}`).join(" · ")}
+                      </p>
+                    ) : null}
+                  </div>
+                );
+              })}
+            </div>
+          </section>
+
+          {p.canManage ? (
           <section className="card">
             <div className="card-header">
               <div>
@@ -275,14 +516,18 @@ const SourcesView = (p: Props) => {
               </ul>
             ) : null}
           </section>
+          ) : null}
         </div>
 
         <div style={{ display: "grid", gap: 16 }}>
+          {p.canManage ? (
           <section className="card">
             <div className="card-header">
               <div>
-                <h2>Add a connection</h2>
-                <p className="card-sub">Credentials stay on the API server and are never sent back in full.</p>
+                <h2>{editing ? `Edit ${editing.name}` : "Add a connection"}</h2>
+                <p className="card-sub">
+                  {editing ? "Leave the password blank to keep the saved one." : "Credentials stay on the API server and are never sent back in full."}
+                </p>
               </div>
             </div>
             <div className="form-grid">
@@ -290,6 +535,7 @@ const SourcesView = (p: Props) => {
                 Engine
                 <select
                   value={kind}
+                  disabled={!!editing}
                   onChange={(e) => {
                     setKind(e.target.value as Kind);
                     setForm({});
@@ -328,15 +574,22 @@ const SourcesView = (p: Props) => {
             </div>
             {test ? <p className={test.ok ? "test-result ok" : "test-result bad"} style={{ marginTop: 12 }}>{test.text}</p> : null}
             <div className="button-row" style={{ marginTop: 12 }}>
+              {editing ? (
+                <button type="button" className="button subtle" onClick={cancelEdit}>
+                  Cancel
+                </button>
+              ) : null}
               <button type="button" className="button ghost" onClick={() => void runTest()} disabled={!!busy}>
                 {busy === "test" ? <span className="spinner" /> : null} Test connection
               </button>
               <button type="button" className="button" onClick={() => void save()} disabled={!!busy}>
-                {busy === "save" ? <span className="spinner" /> : null} Save and use
+                {busy === "save" ? <span className="spinner" /> : null} {editing ? "Save changes" : "Save and use"}
               </button>
             </div>
           </section>
+          ) : null}
 
+          {!p.accountsOn ? (
           <section className="card">
             <div className="card-header">
               <div>
@@ -372,6 +625,7 @@ const SourcesView = (p: Props) => {
               )}
             </div>
           </section>
+          ) : null}
         </div>
       </div>
     </div>

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { AlertRule, AssistantSummary, HistoryItem, Notebook, Snapshot } from "@trace/shared-types";
 import { useAuth } from "./hooks/useAuth";
+import { useSession } from "./hooks/useSession";
 import { useQueryStream } from "./hooks/useQueryStream";
 import { apiOrigin } from "./config";
 import { isValidFor, olapFromModel, type OlapState } from "./cube/olap";
@@ -12,6 +13,8 @@ import ExploreView from "./views/ExploreView";
 import CubeExplorerView from "./views/CubeExplorerView";
 import ActivityView, { type Metrics } from "./views/ActivityView";
 import SourcesView, { type SourceItem } from "./views/SourcesView";
+import AccountView from "./views/AccountView";
+import AuthScreen from "./views/AuthScreen";
 import type { StatusPayload } from "./lib/api";
 
 type Toast = { id: number; kind: "ok" | "bad" | "info"; text: string };
@@ -38,14 +41,20 @@ const store = {
   }
 };
 
-const App = () => {
+type Session = ReturnType<typeof useSession>;
+
+const Workspace = ({ session }: { session: Session }) => {
   const { state: authState, login, logout, accessToken } = useAuth();
   const { state: streamState, runStream, cancel: cancelStream } = useQueryStream();
 
   const [view, setView] = useState<ViewKey>(readView);
   const [theme, setTheme] = useState(() => document.documentElement.dataset.theme ?? "dark");
   const [apiKey, setApiKey] = useState(() => store.get("trace_api_key", ""));
-  const [role, setRole] = useState(() => store.get("trace_role", "user"));
+  const signedIn = session.state.phase === "signed-in" ? session.state : null;
+  const [openRole, setRole] = useState(() => store.get("trace_role", "user"));
+  // With accounts on, the role comes from the account, never from a client toggle.
+  const role = signedIn ? signedIn.user.role : openRole;
+  const [canManage, setCanManage] = useState(true);
 
   const [sql, setSql] = useState("");
   const [result, setResult] = useState<QueryPayload | null>(null);
@@ -72,15 +81,15 @@ const App = () => {
   const headersRef = useRef<Record<string, string>>({});
   const headers = useMemo(() => {
     const h: Record<string, string> = { "Content-Type": "application/json" };
-    const token = accessToken ?? (apiKey.trim() || null);
+    const token = session.token || accessToken || (apiKey.trim() || null);
     if (token) h.Authorization = `Bearer ${token}`;
-    if (role) h["x-trace-role"] = role;
+    if (role && !signedIn) h["x-trace-role"] = role;
     return h;
-  }, [accessToken, apiKey, role]);
+  }, [session.token, accessToken, apiKey, role, signedIn]);
   headersRef.current = headers;
 
   // A new requester identity whenever credentials change → views refetch.
-  const request = useMemo(() => makeRequester(() => headersRef.current), [headers]);
+  const request = useMemo(() => makeRequester(() => headersRef.current, () => session.expired()), [headers, session.expired]);
 
   const toast = useCallback((kind: Toast["kind"], text: string) => {
     const id = Date.now() + Math.random();
@@ -120,7 +129,7 @@ const App = () => {
 
   const loadMeta = useCallback(async () => {
     const results = await Promise.allSettled([
-      request<{ items: SourceItem[]; activeSourceId?: string }>("/data-sources"),
+      request<{ items: SourceItem[]; activeSourceId?: string; canManage?: boolean }>("/data-sources"),
       request<{ items: HistoryItem[] }>("/history"),
       request<Metrics>("/metrics"),
       request<{ items: Snapshot[] }>("/snapshots"),
@@ -131,6 +140,7 @@ const App = () => {
     if (src.status === "fulfilled") {
       setDataSources(src.value.items ?? []);
       setActiveSourceId(src.value.activeSourceId ?? null);
+      setCanManage(src.value.canManage ?? true);
     }
     if (hist.status === "fulfilled") setHistory(hist.value.items ?? []);
     if (met.status === "fulfilled") setMetrics(met.value);
@@ -181,7 +191,7 @@ const App = () => {
   }, [loadModel, activeSourceId, refreshKey]);
 
   useEffect(() => {
-    if (!accessToken) return;
+    if (!accessToken || signedIn) return;
     try {
       const payload = JSON.parse(atob(accessToken.split(".")[1])) as { realm_access?: { roles?: string[] } };
       const roles = payload.realm_access?.roles ?? [];
@@ -224,6 +234,7 @@ const App = () => {
     },
     [sql, request, activeSourceId]
   );
+  const canSql = role !== "viewer";
 
   const openSql = useCallback(
     (q: string, run = true) => {
@@ -395,6 +406,11 @@ const App = () => {
     return () => window.removeEventListener("trace:auth-complete", onAuthComplete);
   });
 
+  useEffect(() => {
+    if (view === "explore" && !canSql) navigate("overview");
+    if (signedIn?.user.mustChangePassword && view !== "account") navigate("account");
+  }, [view, canSql, signedIn?.user.mustChangePassword, navigate]);
+
   const engineOk = status ? !!status.source?.ok : null;
   const seeding = !!status?.source?.seeding;
   const activeSource = dataSources.find((s) => s.id === activeSourceId);
@@ -434,22 +450,26 @@ const App = () => {
       engineLabel={status?.source ? `${status.source.name} · ${status.source.kindLabel}` : undefined}
       engineOk={engineOk}
       historyCount={history.length}
+      hiddenViews={[...(canSql ? [] : ["explore" as ViewKey]), ...(signedIn ? [] : ["account" as ViewKey])]}
+      user={signedIn ? { name: signedIn.user.name, email: signedIn.user.email, role: signedIn.user.role } : null}
       topActions={
-        <div className="seg" role="group" aria-label="Role" title="Role drives OPA policy and PII masking">
-          {["user", "admin"].map((r) => (
-            <button
-              key={r}
-              type="button"
-              className={role === r ? "on" : ""}
-              onClick={() => {
-                setRole(r);
-                store.set("trace_role", r);
-              }}
-            >
-              {r}
-            </button>
-          ))}
-        </div>
+        signedIn ? null : (
+          <div className="seg" role="group" aria-label="Role" title="Role drives OPA policy and PII masking">
+            {["user", "admin"].map((r) => (
+              <button
+                key={r}
+                type="button"
+                className={role === r ? "on" : ""}
+                onClick={() => {
+                  setRole(r);
+                  store.set("trace_role", r);
+                }}
+              >
+                {r}
+              </button>
+            ))}
+          </div>
+        )
       }
     >
       {seeding || (status && !status.source?.ok) ? (
@@ -552,6 +572,8 @@ const App = () => {
           onChanged={sourcesChanged}
           onUploaded={(table) => setFactBySource((f) => ({ ...f, files: table }))}
           onToast={toast}
+          canManage={canManage}
+          accountsOn={!!signedIn}
           apiKey={apiKey}
           role={role}
           authState={authState}
@@ -568,6 +590,19 @@ const App = () => {
         />
       ) : null}
 
+      {view === "account" && signedIn ? (
+        <AccountView
+          call={session.call}
+          user={signedIn.user}
+          config={signedIn.config}
+          sessionId={signedIn.sessionId}
+          sessions={signedIn.sessions}
+          onRefresh={() => void session.refresh()}
+          onToast={toast}
+          onSignOut={() => void session.logout()}
+        />
+      ) : null}
+
       <div className="toast-stack" aria-live="polite">
         {toasts.map((t) => (
           <div key={t.id} className={`toast ${t.kind}`}>
@@ -577,6 +612,39 @@ const App = () => {
       </div>
     </AppShell>
   );
+};
+
+/** Gate: the workspace renders only once the visitor is signed in (or accounts are off). */
+const App = () => {
+  const session = useSession();
+  const st = session.state;
+  if (st.phase === "loading") {
+    return (
+      <div className="auth-page">
+        <span className="spinner" />
+      </div>
+    );
+  }
+  if (st.phase === "unreachable") {
+    return (
+      <div className="auth-page">
+        <div className="auth-card">
+          <h1>Cannot reach Trace</h1>
+          <p className="muted">{st.message}. Is the API running?</p>
+          <button type="button" className="button" onClick={() => void session.refresh()}>
+            Try again
+          </button>
+        </div>
+      </div>
+    );
+  }
+  if (st.phase === "signed-out") {
+    return <AuthScreen config={st.config} notice={st.notice} onLogin={session.login} onSetup={session.setup} onSignup={session.signup} />;
+  }
+  // Re-mount the workspace per account so no state leaks between users.
+  // Also remounts once a forced password change is done, so the data that was blocked loads.
+  const key = st.phase === "signed-in" ? `${st.user.id}:${st.user.mustChangePassword ? "pw" : "ok"}` : "open";
+  return <Workspace key={key} session={session} />;
 };
 
 export default App;

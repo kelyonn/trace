@@ -14,6 +14,8 @@ export type ModelDimension = {
   cardinality: number | null;
   next: string | null;
   numeric?: boolean;
+  flag?: boolean;
+  relevance?: number;
   sql: string;
 };
 

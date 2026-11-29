@@ -1,15 +1,19 @@
 import type { ReactNode } from "react";
 import Icon from "../components/Icon";
 
-export type ViewKey = "overview" | "cube" | "explore" | "activity" | "settings";
+export type ViewKey = "overview" | "cube" | "explore" | "activity" | "settings" | "account";
 
 export const VIEWS: { key: ViewKey; label: string }[] = [
   { key: "overview", label: "Overview" },
   { key: "cube", label: "Cube" },
   { key: "explore", label: "Query" },
   { key: "activity", label: "Activity" },
-  { key: "settings", label: "Sources" }
+  { key: "settings", label: "Sources" },
+  { key: "account", label: "Account" }
 ];
+
+/** Views reachable by URL but not shown as tabs. */
+const TAB_HIDDEN: ViewKey[] = ["account"];
 
 type Props = {
   view: ViewKey;
@@ -20,6 +24,8 @@ type Props = {
   engineOk: boolean | null;
   historyCount: number;
   topActions?: ReactNode;
+  hiddenViews?: ViewKey[];
+  user?: { name: string; email: string; role: string } | null;
   children: ReactNode;
 };
 
@@ -41,7 +47,7 @@ const Glyph = () => (
   </svg>
 );
 
-const AppShell = ({ view, onNavigate, theme, onToggleTheme, engineLabel, engineOk, historyCount, topActions, children }: Props) => (
+const AppShell = ({ view, onNavigate, theme, onToggleTheme, engineLabel, engineOk, historyCount, topActions, hiddenViews = [], user, children }: Props) => (
   <div className="app">
     <header className="topbar">
       <button type="button" className="wordmark" onClick={() => onNavigate("overview")}>
@@ -49,7 +55,7 @@ const AppShell = ({ view, onNavigate, theme, onToggleTheme, engineLabel, engineO
         trace
       </button>
       <nav className="nav" aria-label="Primary">
-        {VIEWS.map((v) => (
+        {VIEWS.filter((v) => !TAB_HIDDEN.includes(v.key) && !hiddenViews.includes(v.key)).map((v) => (
           <button
             key={v.key}
             type="button"
@@ -68,6 +74,17 @@ const AppShell = ({ view, onNavigate, theme, onToggleTheme, engineLabel, engineO
           {engineLabel ?? "connecting…"}
         </span>
         {topActions}
+        {user ? (
+          <button
+            type="button"
+            className={view === "account" ? "btn on user-chip" : "btn user-chip"}
+            onClick={() => onNavigate("account")}
+            title={`${user.email} · ${user.role}`}
+          >
+            <span className="avatar">{(user.name || user.email).slice(0, 1).toUpperCase()}</span>
+            {user.name.split(" ")[0]}
+          </button>
+        ) : null}
         <button
           type="button"
           className="btn icon"

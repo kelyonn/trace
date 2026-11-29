@@ -10,11 +10,18 @@ export class ApiError extends Error {
   }
 }
 
-export function makeRequester(getHeaders: () => Record<string, string>): Requester {
+/** Fastify rejects an empty body that claims to be JSON, so only send the content type with a body. */
+export function headersFor(headers: Record<string, string>, hasBody: boolean): Record<string, string> {
+  if (hasBody) return headers;
+  const { "Content-Type": _drop, ...rest } = headers;
+  return rest;
+}
+
+export function makeRequester(getHeaders: () => Record<string, string>, onAuthError?: (code: string | undefined) => void): Requester {
   return async function request<T>(path: string, init?: { method?: string; body?: unknown }): Promise<T> {
     const response = await fetch(`${apiBase}${path}`, {
       method: init?.method ?? (init?.body !== undefined ? "POST" : "GET"),
-      headers: getHeaders(),
+      headers: headersFor(getHeaders(), init?.body !== undefined),
       body: init?.body !== undefined ? JSON.stringify(init.body) : undefined
     });
     if (!response.ok) {
@@ -23,6 +30,7 @@ export function makeRequester(getHeaders: () => Record<string, string>): Request
       const msg = err.details
         ? `${err.message ?? "Request failed"}: ${String(err.details).slice(0, 400)}`
         : err.message;
+      if (response.status === 401 && onAuthError) onAuthError(err.code);
       throw new ApiError(msg ?? `Request failed (${response.status})`, err.code);
     }
     return (await response.json()) as T;

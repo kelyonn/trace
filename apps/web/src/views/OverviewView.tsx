@@ -47,14 +47,29 @@ function plan(model: AutoModel) {
 
   const month = monthDim(model);
   const cats = categoryDims(model);
-  const readable = cats.filter((d) => (d.cardinality ?? 99) <= 25 && !d.numeric);
+  // Business dimensions first (region, channel, segment…); yes/no flags last. Stable within a score.
+  const readable = cats
+    .filter((d) => (d.cardinality ?? 99) <= 25 && !d.numeric)
+    .map((d, i) => ({ d, i }))
+    .sort((a, b) => (b.d.relevance ?? 0) - (a.d.relevance ?? 0) || a.i - b.i)
+    .map((x) => x.d);
   const series = readable.find((d) => (d.cardinality ?? 99) <= 8) ?? readable[0];
   const breakdowns = readable.filter((d) => d.key !== series?.key).slice(0, 2);
   // Heatmap: two readable dimensions, from different tables when possible.
   const h1 = readable[0];
   const h2 = readable.find((d) => d.group !== h1?.group && d.key !== h1?.key) ?? readable[1];
   // Top entities: the finest-grained text dimension.
-  const entity = [...cats].filter((d) => !d.numeric).sort((a, b) => (b.cardinality ?? 0) - (a.cardinality ?? 0))[0];
+  // A business entity (customer, product, store…): a name-like column on a joined table, not an
+  // identifier such as an order number. Falls back to the finest non-identifier dimension.
+  const IDENT = /(^|_)(number|ref|reference|code|sku|email|uuid|id|key)($|_)/i;
+  const entities = cats.filter((d) => !d.numeric && !d.flag && !IDENT.test(d.column) && (d.cardinality ?? 0) > 25);
+  const entity =
+    [...entities].sort(
+      (a, b) =>
+        Number(/^(name|title)$/i.test(b.column)) - Number(/^(name|title)$/i.test(a.column)) ||
+        Number(b.table !== model.fact.table) - Number(a.table !== model.fact.table) ||
+        (b.cardinality ?? 0) - (a.cardinality ?? 0)
+    )[0] ?? [...cats].filter((d) => !d.numeric && !IDENT.test(d.column)).sort((a, b) => (b.cardinality ?? 0) - (a.cardinality ?? 0))[0];
   return { primary, kpis: kpis.slice(0, 4), month, series, breakdowns, heat: h1 && h2 ? [h1, h2] : null, entity };
 }
 
