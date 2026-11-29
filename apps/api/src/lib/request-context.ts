@@ -26,15 +26,17 @@ const PASSWORD_CHANGE_ROUTES = new Set(["/api/v1/auth/me", "/api/v1/auth/passwor
 
 const pathOf = (url: string) => url.split("?")[0] ?? url;
 
-function extractQueryToken(request: FastifyRequest): string | undefined {
-  const q = request.query as { token?: string } | undefined;
-  const value = q?.token;
-  return typeof value === "string" && value.length > 0 ? value : undefined;
-}
+/**
+ * A query's event stream. EventSource cannot send an Authorization header, so
+ * the stream is authorised by its query id instead: a single-use, short-lived
+ * ticket issued only to the authenticated caller (see lib/stream-jobs.ts).
+ * Tokens are never accepted in the URL, where they would be logged.
+ */
+const STREAM_PATH = /^\/api\/v1\/queries\/[^/]+\/stream$/;
 
 function bearer(request: FastifyRequest): string {
   const header = (request.headers.authorization as string | undefined) ?? "";
-  return header.replace(/^Bearer\s+/i, "").trim() || extractQueryToken(request) || "";
+  return header.replace(/^Bearer\s+/i, "").trim();
 }
 
 const deny = (reply: FastifyReply, status: number, code: string, message: string) =>
@@ -63,9 +65,15 @@ export function attachTraceHooks(fastify: FastifyInstance): void {
     const path = pathOf(request.url);
     const scope = currentScope();
 
+    if (STREAM_PATH.test(path)) {
+      // The route checks the ticket and restores the caller's role and scope from it.
+      request.trace = { role: "viewer", maskColumns: [], actor: "stream" };
+      return;
+    }
+
     if (authMode() === "off") {
       if (!isPublicPath(request.url)) {
-        const auth = await authenticate((request.headers.authorization as string | undefined) ?? "", extractQueryToken(request));
+        const auth = await authenticate((request.headers.authorization as string | undefined) ?? "");
         if (!auth.ok) return deny(reply, 401, "UNAUTHORIZED", auth.message ?? "Authentication required");
       }
       request.trace = await buildTraceContext(request);

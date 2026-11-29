@@ -11,17 +11,10 @@ export type StreamState =
 
 import { apiBase as API_BASE } from "../config";
 
-function streamUrl(queryId: string, bearerToken: string | null): string {
-  const base = `${API_BASE}/queries/${queryId}/stream`;
-  if (!bearerToken) return base;
-  return `${base}?token=${encodeURIComponent(bearerToken)}`;
-}
-
-function extractBearer(headers: Record<string, string>): string | null {
-  const auth = headers.Authorization ?? headers.authorization;
-  if (!auth) return null;
-  const token = auth.replace(/^Bearer\s+/i, "").trim();
-  return token || null;
+// The query id returned by the authenticated POST is a single-use stream ticket,
+// so the stream URL carries no credentials.
+function streamUrl(queryId: string): string {
+  return `${API_BASE}/queries/${queryId}/stream`;
 }
 
 export function useQueryStream() {
@@ -31,8 +24,6 @@ export function useQueryStream() {
   const runStream = useCallback(async (sql: string, headers: Record<string, string>) => {
     esRef.current?.close();
     setState({ status: "streaming", columns: [], rows: [], rowCount: 0 });
-
-    const bearer = extractBearer(headers);
 
     try {
       const res = await fetch(`${API_BASE}/queries`, {
@@ -47,7 +38,7 @@ export function useQueryStream() {
       }
       const { queryId } = (await res.json()) as { queryId: string };
 
-      const es = new EventSource(streamUrl(queryId, bearer));
+      const es = new EventSource(streamUrl(queryId));
       esRef.current = es;
 
       let currentColumns: Column[] = [];

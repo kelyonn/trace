@@ -7,6 +7,7 @@ import { evaluatePolicy } from "../lib/policy.js";
 import { metrics } from "../lib/state.js";
 import { activeSourceId } from "../lib/sources.js";
 import { pendingQueries, enqueueStreamJob } from "../lib/stream-jobs.js";
+import { currentScope } from "../lib/request-scope.js";
 
 export default async function streamRoutes(fastify: FastifyInstance): Promise<void> {
   fastify.post<{ Body: { sql?: string } }>(
@@ -43,7 +44,7 @@ export default async function streamRoutes(fastify: FastifyInstance): Promise<vo
     }
   );
 
-  fastify.get<{ Params: { id: string }; Querystring: { token?: string } }>(
+  fastify.get<{ Params: { id: string } }>(
     "/api/v1/queries/:id/stream",
     {
       schema: {
@@ -51,10 +52,6 @@ export default async function streamRoutes(fastify: FastifyInstance): Promise<vo
           type: "object",
           required: ["id"],
           properties: { id: { type: "string" } }
-        },
-        querystring: {
-          type: "object",
-          properties: { token: { type: "string" } }
         }
       }
     },
@@ -69,6 +66,9 @@ export default async function streamRoutes(fastify: FastifyInstance): Promise<vo
 
       pendingQueries.delete(id);
       const { sql, role, maskColumns: colsToMask } = job;
+      // Run as the caller who queued the query: same user, actor and data source.
+      const scope = currentScope();
+      if (scope && job.scope) Object.assign(scope, job.scope);
       const sourceId = activeSourceId();
 
       // We write the SSE stream to the raw socket ourselves, so take the reply out of Fastify's hands.

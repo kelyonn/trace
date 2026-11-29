@@ -63,12 +63,11 @@ export async function verifyJwt(token: string): Promise<boolean> {
  * When AUTH_REQUIRED=true, accept a valid API key or (if Keycloak enabled) a valid JWT.
  */
 export async function authenticate(
-  authHeader: string,
-  queryToken?: string
+  authHeader: string
 ): Promise<{ ok: boolean; message?: string }> {
   if (!isAuthRequired) return { ok: true };
 
-  const token = extractBearer(authHeader) || queryToken?.trim() || "";
+  const token = extractBearer(authHeader);
   if (!token) {
     return { ok: false, message: "Missing credentials" };
   }
