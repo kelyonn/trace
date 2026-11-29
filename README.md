@@ -112,8 +112,24 @@ Exactly one source is active at a time. Switching closes the previous connection
 | SQLite | opened read-only |
 | Trino | coordinator, catalog, schema |
 | CSV / JSON | drag and drop; loaded into an embedded Postgres with inferred types, joinable on `*_id` |
+| DuckDB | files opened read-only, with host file and network access disabled |
 | Retail demo | built in: a star schema with about 80k orders |
 | Fleet trips | built in: a synthetic ride-hailing database |
+| Enterprise datasets | generated on demand, see below |
+
+**Hot swap.** Add, edit, test, reconnect, switch and remove sources while the API runs. Each signed-in user has their own active source, so one person switching never moves another; an admin can set the default for everyone. A swap retires the old connection once its in-flight queries finish, idle connections close on their own, and cached models and results are dropped when a source is edited or regenerated.
+
+### Enterprise datasets
+
+Generate a realistic warehouse in seconds, from the **Sources** page. They are built in-process with DuckDB, deterministically, and written to `data/datasets/`.
+
+| Dataset | Domain | Tables | Largest table (small → XL) |
+|---|---|---|---|
+| Global Retail Enterprise | omnichannel retail, 30 countries | 18 | sales lines: 1M → 60M |
+| SaaS Revenue & Usage | B2B software | 11 | usage events: 1M → 60M |
+| Global Logistics Network | 3PL / supply chain | 10 | shipments: 0.5M → 40M |
+
+The Large retail build is 34M rows across 18 tables (927 MB) and takes about 14 seconds on an Apple M-series laptop. While a dataset is being regenerated, the previous copy keeps answering queries, then the new file is swapped in.
 
 ## Run it
 
@@ -139,18 +155,33 @@ The connector tests run each dialect end to end without a database server: SQLit
 | **Read-only** | every external session is opened read-only, with a statement timeout and a row cap |
 | **PII masking** | columns in `MASK_COLUMNS` are hidden from the model and masked in raw results for non-admins |
 | **Policy** | OPA evaluates queries, schema access, exports and source activation |
-| **Auth** | Keycloak JWT with PKCE in the web app, or an API key |
+| **Accounts** | sign-in with scrypt-hashed passwords and server-side sessions; roles `admin`, `analyst`, `viewer` |
+| **Auth** | built-in accounts by default; Keycloak JWT with PKCE, or an API key, also work |
 | **Audit** | every data fetch is logged |
 | **Credentials** | stored server-side, mode 600, never in git |
 
 | Variable | Default | |
 |---|---|---|
 | `ENGINE` | `auto` | Trino if reachable, else the last source |
-| `AUTH_REQUIRED` | `false` | restricts source management to admins |
+| `TRACE_AUTH` | `accounts` | `accounts` requires sign-in (the first visitor creates the owner); `off` keeps the open local mode |
+| `TRACE_ALLOW_SIGNUP` | unset | let people create their own `viewer` account from the sign-in page |
+| `AUTH_REQUIRED` | `false` | with `TRACE_AUTH=off`, restricts source management to admins |
 | `MASK_COLUMNS` | `customers.name,drivers.name,email,phone` | |
 | `MAX_RESULT_ROWS` | `50000` | |
 | `STATEMENT_TIMEOUT_MS` | `30000` | |
 | `OPA_ENABLED` | `false` | |
+
+### Accounts and roles
+
+The first time Trace starts, the sign-in page asks you to create the owner account, which is an admin. Admins add people from **Account**, who get a temporary password they must change on first sign-in. Failed sign-ins lock an email for 15 minutes, a password change signs out other devices, and the last admin cannot be demoted, disabled or deleted.
+
+| Role | Dashboards and cube | SQL workspace | Export | Sources, datasets, users |
+|---|:-:|:-:|:-:|:-:|
+| `viewer` | yes | no | no | no |
+| `analyst` | yes | yes | yes | no |
+| `admin` | yes | yes | yes | yes |
+
+Run with `TRACE_AUTH=off` for the old open mode (used by the test suite).
 
 <details>
 <summary><b>Layout and docs</b></summary>
