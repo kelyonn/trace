@@ -15,10 +15,10 @@ export type TableInfo = {
 export type ResultColumn = { name: string; type: string };
 export type QueryResult = { columns: ResultColumn[]; rows: unknown[][] };
 
-export type SourceKind = "demo" | "files" | "postgres" | "mysql" | "sqlite" | "trino";
+export type SourceKind = "demo" | "files" | "postgres" | "mysql" | "sqlite" | "trino" | "duckdb";
 
 export interface Dialect {
-  name: "postgres" | "mysql" | "sqlite" | "trino";
+  name: "postgres" | "mysql" | "sqlite" | "trino" | "duckdb";
   quote(identifier: string): string;
   /** Text label for a dimension value (NULL-safe). */
   label(expr: string): string;

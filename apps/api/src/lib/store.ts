@@ -1,5 +1,6 @@
 import { promises as fs } from "fs";
 import path from "path";
+import { currentScope } from "./request-scope.js";
 import type {
   HistoryItem as QueryHistoryItem,
   AuditEvent,
@@ -10,7 +11,8 @@ import type {
 
 export type { QueryHistoryItem, AuditEvent, Notebook, Snapshot, AlertRule };
 
-export const dataDir = path.join(process.cwd(), "data");
+/** Where accounts, sessions, history and sources are kept. Tests point this at a temp dir. */
+export const dataDir = process.env.TRACE_DATA_DIR ?? path.join(process.cwd(), "data");
 
 const historyFile = path.join(dataDir, "history.json");
 const auditFile = path.join(dataDir, "audit.json");
@@ -50,13 +52,13 @@ export async function initStores(): Promise<void> {
 }
 
 export function addHistory(item: QueryHistoryItem): void {
-  queryHistory.unshift(item);
+  queryHistory.unshift({ ...item, userId: item.userId ?? currentScope()?.userId });
   if (queryHistory.length > maxHistory) queryHistory.pop();
   void writeJson(historyFile, queryHistory);
 }
 
 export function addAudit(event: AuditEvent): void {
-  auditEvents.unshift(event);
+  auditEvents.unshift({ ...event, actor: event.actor ?? currentScope()?.actor });
   if (auditEvents.length > maxAudit) auditEvents.pop();
   void writeJson(auditFile, auditEvents);
 }

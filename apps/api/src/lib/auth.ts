@@ -39,6 +39,16 @@ function looksLikeJwt(token: string): boolean {
   return token.split(".").length === 3;
 }
 
+/** The verified claims of a Keycloak access token, or null. */
+export async function verifyJwtPayload(token: string): Promise<import("jose").JWTPayload | null> {
+  if (!keycloakEnabled || !looksLikeJwt(token)) return null;
+  try {
+    return (await jwtVerify(token, getJwks())).payload;
+  } catch {
+    return null;
+  }
+}
+
 export async function verifyJwt(token: string): Promise<boolean> {
   if (!keycloakEnabled || !looksLikeJwt(token)) return false;
   try {

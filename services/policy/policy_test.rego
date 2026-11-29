@@ -76,6 +76,10 @@ test_export_admin if {
     trace.allow_export with input as {"action": "export", "role": "admin"}
 }
 
+test_export_analyst if {
+    trace.allow_export with input as {"action": "export", "role": "analyst"}
+}
+
 test_export_user_denied if {
     not trace.allow_export with input as {"action": "export", "role": "user"}
 }

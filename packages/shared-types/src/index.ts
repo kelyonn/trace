@@ -30,14 +30,18 @@ export type HistoryItem = {
   status: "completed" | "failed";
   error?: string;
   dataSourceId: string;
+  /** The account that ran it, when sign-in is on. */
+  userId?: string;
 };
 
 export type AuditEvent = {
   id: string;
-  action: "query" | "schema" | "explain" | "activate_source";
+  action: "query" | "schema" | "explain" | "activate_source" | "source" | "dataset" | "auth" | "user";
   dataSourceId: string;
   timestamp: string;
   detail?: string;
+  /** Who did it: the signed-in user's email, "api-key" or "anonymous". */
+  actor?: string;
 };
 
 export type AlertRule = {

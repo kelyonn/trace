@@ -4,7 +4,7 @@
  * column types in a common vocabulary.
  */
 import type { PGlite } from "@electric-sql/pglite";
-import { postgresDialect, mysqlDialect, sqliteDialect, trinoDialect } from "./dialects.js";
+import { postgresDialect, mysqlDialect, sqliteDialect, trinoDialect, duckdbDialect } from "./dialects.js";
 import { introspectMysql, introspectPostgres, introspectTrino, inferKeys } from "./introspect-sql.js";
 import { kindOf, normalizeValue, stripSemicolon, type Connector, type QueryResult, type TableInfo } from "./types.js";
 
@@ -407,5 +407,143 @@ export class TrinoConnector implements Connector {
 
   async close() {
     /* stateless */
+  }
+}
+
+// ---------------------------------------------------------------------------
+// DuckDB (@duckdb/node-api, read-only, sandboxed)
+// ---------------------------------------------------------------------------
+
+export type DuckDbConfig = { path: string; threads?: number };
+
+type DuckInstance = import("@duckdb/node-api").DuckDBInstance;
+
+/**
+ * One instance per file, shared by every connector on that file: DuckDB refuses
+ * to open the same database twice in one process with different settings.
+ */
+const duckInstances = new Map<string, { instance: Promise<DuckInstance>; users: number }>();
+
+async function openDuck(path: string, threads?: number): Promise<DuckInstance> {
+  const { existsSync } = await import("fs");
+  if (!existsSync(path)) throw new Error(`DuckDB file not found: ${path}`);
+  const { DuckDBInstance } = await import("@duckdb/node-api");
+  return DuckDBInstance.create(path, {
+    access_mode: "READ_ONLY",
+    // No reading of arbitrary local files or URLs through SQL (read_csv('/etc/…'), httpfs, …).
+    enable_external_access: "false",
+    autoinstall_known_extensions: "false",
+    autoload_known_extensions: "false",
+    ...(threads ? { threads: String(threads) } : {}),
+    // Queries cannot SET their way around the above.
+    lock_configuration: "true"
+  });
+}
+
+/** Release every DuckDB handle on a file, e.g. before it is regenerated or deleted. */
+export async function closeDuckFile(path: string): Promise<void> {
+  const entry = duckInstances.get(path);
+  if (!entry) return;
+  duckInstances.delete(path);
+  try {
+    (await entry.instance).closeSync();
+  } catch {
+    /* already closed */
+  }
+}
+
+export class DuckDbConnector implements Connector {
+  readonly kind = "duckdb" as const;
+  readonly dialect = duckdbDialect;
+  private acquired = false;
+  constructor(private readonly cfg: DuckDbConfig) {}
+
+  private instance(): Promise<DuckInstance> {
+    let entry = duckInstances.get(this.cfg.path);
+    if (!entry) {
+      const instance = openDuck(this.cfg.path, this.cfg.threads);
+      entry = { instance, users: 0 };
+      duckInstances.set(this.cfg.path, entry);
+      instance.catch(() => duckInstances.delete(this.cfg.path));
+    }
+    if (!this.acquired) {
+      entry.users++;
+      this.acquired = true;
+    }
+    return entry.instance;
+  }
+
+  async query(sql: string, maxRows = DEFAULT_MAX_ROWS): Promise<QueryResult> {
+    const conn = await (await this.instance()).connect();
+    // DuckDB has no statement_timeout: interrupt the connection instead.
+    const timer = setTimeout(() => conn.interrupt(), STATEMENT_TIMEOUT_MS);
+    try {
+      const reader = await conn.runAndReadUntil(stripSemicolon(sql), maxRows);
+      const types = reader.columnTypes().map((t) => String(t).toLowerCase());
+      const columns = reader.columnNames().map((name, i) => ({ name, type: types[i] ?? "varchar" }));
+      const rows = (reader.getRowsJS() as unknown[][]).slice(0, maxRows).map((r) => r.map(normalizeValue));
+      return { columns, rows };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (/interrupt/i.test(msg)) throw new Error(`Query exceeded the ${STATEMENT_TIMEOUT_MS} ms statement timeout`);
+      throw err;
+    } finally {
+      clearTimeout(timer);
+      conn.closeSync();
+    }
+  }
+
+  async introspect(): Promise<TableInfo[]> {
+    const [tables, columns, constraints] = await Promise.all([
+      this.query(
+        "SELECT table_name, estimated_size FROM duckdb_tables() WHERE schema_name = 'main' AND NOT internal ORDER BY table_name"
+      ),
+      this.query(
+        "SELECT table_name, column_name, data_type FROM duckdb_columns() WHERE schema_name = 'main' AND NOT internal ORDER BY table_name, column_index"
+      ),
+      this.query(
+        "SELECT table_name, constraint_type, constraint_column_names, referenced_table, referenced_column_names FROM duckdb_constraints() WHERE schema_name = 'main' AND constraint_type IN ('PRIMARY KEY', 'FOREIGN KEY')"
+      )
+    ]);
+    const out: TableInfo[] = tables.rows.map((r) => ({
+      name: String(r[0]),
+      rowCount: r[1] === null ? null : Number(r[1]),
+      columns: [],
+      primaryKey: [],
+      foreignKeys: []
+    }));
+    const byName = new Map(out.map((t) => [t.name, t]));
+    for (const r of columns.rows) {
+      byName.get(String(r[0]))?.columns.push({ name: String(r[1]), type: String(r[2]).toLowerCase(), kind: kindOf(String(r[2])) });
+    }
+    const list = (v: unknown): string[] => (Array.isArray(v) ? v.map(String) : typeof v === "string" ? JSON.parse(v) : []);
+    for (const r of constraints.rows) {
+      const t = byName.get(String(r[0]));
+      if (!t) continue;
+      const cols = list(r[2]);
+      if (r[1] === "PRIMARY KEY") t.primaryKey.push(...cols);
+      else if (r[3]) {
+        const refs = list(r[4]);
+        cols.forEach((c, i) => t.foreignKeys.push({ column: c, refTable: String(r[3]), refColumn: refs[i] ?? "id" }));
+      }
+    }
+    inferKeys(out);
+    return out;
+  }
+
+  async explain(sql: string) {
+    const res = await this.query(this.dialect.explain(stripSemicolon(sql)));
+    return res.rows.map((r) => String(r[r.length - 1])).join("\n");
+  }
+
+  async ping() {
+    await this.query("SELECT 1");
+  }
+
+  async close() {
+    if (!this.acquired) return;
+    this.acquired = false;
+    const entry = duckInstances.get(this.cfg.path);
+    if (entry && --entry.users <= 0) await closeDuckFile(this.cfg.path);
   }
 }

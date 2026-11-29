@@ -40,12 +40,12 @@ mask_columns contains col if {
 
 # ---------------------------------------------------------------------------
 # allow_export
-# Only admins may trigger CSV exports.
+# Admins and analysts may trigger CSV exports.
 # ---------------------------------------------------------------------------
 
 allow_export if {
     input.action == "export"
-    input.role == "admin"
+    input.role in {"admin", "analyst"}
 }
 
 # ---------------------------------------------------------------------------

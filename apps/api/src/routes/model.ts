@@ -70,7 +70,7 @@ export default async function modelRoutes(fastify: FastifyInstance): Promise<voi
         return reply.status(400).send({ error: { code: "BAD_REQUEST", message: err instanceof Error ? err.message : String(err) } });
       }
       if (request.body.sqlOnly) return { sql };
-      const allowed = await evaluatePolicy({ role, action: "query", sql });
+      const allowed = await evaluatePolicy({ role, action: "query", sql, generated: true });
       if (!allowed) return reply.status(403).send({ error: { code: "FORBIDDEN", message: "Query blocked by policy" } });
 
       const key = makeCacheKey(sourceId, role, sql);

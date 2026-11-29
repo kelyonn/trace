@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, vi } from "vitest";
-import { makeCacheKey, getCached, setCached, queryCache } from "../lib/cache.js";
+import { makeCacheKey, getCached, setCached, invalidateCache, queryCache } from "../lib/cache.js";
 
 describe("query cache", () => {
   beforeEach(() => {
@@ -21,6 +21,19 @@ describe("query cache", () => {
     const k1 = makeCacheKey("src", "admin", "SELECT 1");
     const k2 = makeCacheKey("src", "user", "SELECT 1");
     expect(k1).not.toBe(k2);
+  });
+
+  it("invalidates one source without touching the others", () => {
+    const payload = { columns: [], rows: [], rowCount: 0 };
+    const a = makeCacheKey("a", "admin", "SELECT 1");
+    const b = makeCacheKey("b", "admin", "SELECT 1");
+    setCached(a, payload);
+    setCached(b, payload);
+    invalidateCache("a");
+    expect(getCached(a)).toBeNull();
+    expect(getCached(b)).toEqual(payload);
+    invalidateCache();
+    expect(getCached(b)).toBeNull();
   });
 
   it("returns null after TTL expires", () => {

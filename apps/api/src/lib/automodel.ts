@@ -32,6 +32,10 @@ export type ModelDimension = {
   next: string | null;
   /** Derived from a numeric column (e.g. a small integer code). */
   numeric?: boolean;
+  /** A yes/no attribute: rarely a useful axis or series. */
+  flag?: boolean;
+  /** Business relevance for choosing defaults: higher is a better axis or series. */
+  relevance?: number;
   sql: string;
 };
 
@@ -62,6 +66,23 @@ export type AutoModel = {
 };
 
 const MONEY_RE = /amount|revenue|price|cost|sales|total|value|spend|fare|fee|salary|income|profit|budget|payment/i;
+/** Columns where SUM is meaningless (prices, rates, scores, elapsed days): offered as averages only. */
+const NON_ADDITIVE_RE = /(^|_)price$|(^|_)(rate|ratio|pct|percent|percentage|score|rating|csat|avg|average|temperature|temp|lat|lng|lon|latitude|longitude)($|_)|_days$|^days_/i;
+/** Headline-worthy measures, and ones that read better as supporting figures. */
+const PRIMARY_MEASURE_RE = /(^|_)(net_)?(revenue|sales|mrr|arr|fare|amount|gmv)(_|$)|profit/i;
+const SECONDARY_MEASURE_RE = /discount|tax|surcharge|tip|refund|fee|cost_of|cogs|cost_impact|^cost$/i;
+/** Dimensions people slice by in a business: they make better series, axes and breakdowns. */
+const BUSINESS_DIM_RE = /region|country|channel|segment|categor|type|tier|plan|mode|method|class|format|industry|sector|platform|department|brand|payment|team|carrier|continent/i;
+/** Useful, but usually dominated by one value (95% "completed"), so they make weaker series. */
+const SKEWED_DIM_RE = /status|priority|reason/i;
+const FLAG_RE = /^(is|has|opt)_|_opt_in$|_flag$/i;
+
+const measureScore = (name: string) =>
+  (PRIMARY_MEASURE_RE.test(name) ? 4 : 0) +
+  (MONEY_RE.test(name) ? 2 : 0) +
+  (/revenue|sales/i.test(name) ? 1 : 0) -
+  (SECONDARY_MEASURE_RE.test(name) ? 3 : 0);
+
 const KEY_RE = /(^id$|_id$|^uuid$|_uuid$|_key$|^pk$)/i;
 const DATE_NAME_RE = /(date|time|_at$|_on$|day|month|period|timestamp)/i;
 const RE_ISO = /^\d{4}-\d{2}-\d{2}/;
@@ -246,6 +267,9 @@ export async function buildModel(
       cardinality: distinct,
       next: null,
       numeric: kind === "number",
+      flag: kind === "boolean" || FLAG_RE.test(c.column),
+      relevance:
+        (BUSINESS_DIM_RE.test(c.column) ? 3 : SKEWED_DIM_RE.test(c.column) ? 1 : 0) - (kind === "boolean" || FLAG_RE.test(c.column) ? 6 : 0),
       sql: d.label(colRef(c.alias, c.column))
     };
     const list = categoryByTable.get(c.table.name) ?? [];
@@ -300,12 +324,14 @@ export async function buildModel(
   const measures: ModelMeasure[] = [];
   const factKeys = new Set([...fact.primaryKey, ...fact.foreignKeys.map((f) => f.column)]);
   const numericFact = fact.columns.filter((c) => c.kind === "number" && !factKeys.has(c.name) && !KEY_RE.test(c.name));
-  const moneyFirst = [...numericFact].sort((a, b) => Number(MONEY_RE.test(b.name)) - Number(MONEY_RE.test(a.name)));
-  for (const c of moneyFirst) {
+  const ranked = [...numericFact].sort((a, b) => measureScore(b.name) - measureScore(a.name));
+  const additive = ranked.filter((c) => !NON_ADDITIVE_RE.test(c.name));
+  const money = (name: string) => MONEY_RE.test(name) || currencyOf(name) !== "$";
+  for (const c of additive) {
     measures.push({
       key: `sum:${c.name}`,
       label: /^total/i.test(c.name) ? titleCase(c.name) : `Total ${titleCase(c.name)}`,
-      format: MONEY_RE.test(c.name) || currencyOf(c.name) !== "$" ? "money" : "number",
+      format: money(c.name) ? "money" : "number",
       currency: currencyOf(c.name),
       sql: `SUM(${colRef("f", c.name)})`,
       aliases: ["f"]
@@ -324,11 +350,11 @@ export async function buildModel(
       aliases: [j.alias]
     });
   }
-  for (const c of moneyFirst) {
+  for (const c of ranked) {
     measures.push({
       key: `avg:${c.name}`,
       label: `Average ${titleCase(c.name)}`,
-      format: MONEY_RE.test(c.name) || currencyOf(c.name) !== "$" ? "money" : "number",
+      format: money(c.name) ? "money" : "number",
       currency: currencyOf(c.name),
       sql: `AVG(${colRef("f", c.name)})`,
       aliases: ["f"]
@@ -372,7 +398,7 @@ export function chooseDefaults(dims: ModelDimension[], measures: ModelMeasure[])
     if (x.kind === "time") return 5;
     const c = x.cardinality ?? 50;
     if (c < 2) return -10;
-    return 10 - Math.abs(Math.log2(c / 7)) * 2 - (x.numeric ? 4 : 0);
+    return 10 - Math.abs(Math.log2(c / 7)) * 2 - (x.numeric ? 4 : 0) + (x.relevance ?? 0);
   };
   const picked: ModelDimension[] = [];
   const usedGroups = new Set<string>();
