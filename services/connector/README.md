@@ -1,38 +1,20 @@
-# Connector service
+# Connectors
 
-Owns the per-source adapter layer. Each adapter implements a common interface so the query orchestrator can swap sources without knowing the underlying driver.
+There is no separate connector service: the adapters run inside the API. The interface is `Connector` in [`apps/api/src/lib/connectors/types.ts`](../../apps/api/src/lib/connectors/types.ts), and each source implements it in `connectors.ts` next to it.
 
-## Adapter interface (planned)
+| Method | Does |
+|---|---|
+| `ping()` | tests the connection |
+| `introspect()` | lists tables with columns, keys and row counts |
+| `query(sql, maxRows)` | runs SQL, capped at `maxRows` rows |
+| `explain(sql)` | returns the query plan |
+| `close()` | releases the connection or pool |
 
-```typescript
-interface ConnectorAdapter {
-  /** Test connectivity and return source metadata. */
-  ping(): Promise<{ ok: boolean; version?: string }>;
+Postgres, MySQL/MariaDB, SQLite, DuckDB, Trino and the embedded Postgres (demo and uploaded files) are implemented. Snowflake, BigQuery and SQL Server are reachable through Trino catalogs.
 
-  /** Return all tables accessible to the configured credentials. */
-  listTables(schema?: string): Promise<string[]>;
+## Adding a connector
 
-  /** Return column metadata for a given table. */
-  describeTable(table: string): Promise<Column[]>;
-
-  /** Execute SQL and return paginated results. */
-  query(sql: string, options?: QueryOptions): Promise<QueryResult>;
-}
-```
-
-## Supported sources (MVP)
-
-| Source | Status | Driver |
-|--------|--------|--------|
-| Postgres | Done (via Trino) | Trino postgresql connector |
-| Snowflake | Planned | Trino snowflake connector |
-| BigQuery | Planned | Trino bigquery connector |
-| SQL Server | Planned | Trino sqlserver connector |
-
-## Adding a new connector
-
-1. Create `src/adapters/<name>.ts` implementing `ConnectorAdapter`.
-2. Register the adapter in `src/registry.ts`.
-3. Add a Trino catalog config in `services/query-engine/trino/catalog/<name>.properties`.
-4. Add unit tests in `src/__tests__/<name>.test.ts`.
-5. Update `docs/MVP_STATUS.md`.
+1. Add a `Dialect` in `dialects.ts` if the SQL differs.
+2. Implement `Connector` in `connectors.ts`.
+3. Add the kind to `SourceKind` and create it in `apps/api/src/lib/sources.ts`.
+4. Add a test in `apps/api/src/__tests__/`.

@@ -13,7 +13,6 @@ trace/
     auth/               # Keycloak realm config and deployment assets
   packages/
     shared-types/       # Shared DTOs and API types
-    ui-kit/             # Reusable UI components
   infra/
     docker/             # Dockerfiles, compose files
     k8s/                # Helm charts or manifests (optional)
