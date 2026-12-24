@@ -70,7 +70,7 @@ describe("query stream tickets", () => {
     const res = await app.inject({ method: "GET", url: `/api/v1/queries/${id}/stream` });
     expect(res.statusCode).toBe(200);
     expect(res.headers["content-type"]).toContain("text/event-stream");
-  });
+  }, 60_000); // the first query also starts the embedded Postgres
 
   it("is single-use", async () => {
     const id = await queue(await signIn());
