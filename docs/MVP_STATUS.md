@@ -49,7 +49,7 @@ Each query already uses every core, so ten at once queue for the same CPU. Meeti
 | Local dev (default) | `AUTH_REQUIRED=false` | No credential required; optional `x-trace-role` + API key |
 | API key | `AUTH_REQUIRED=true` | Bearer must match `API_KEY` |
 | Keycloak | `KEYCLOAK_ENABLED=true` | Valid JWT sets role from `realm_access.roles`; API key still accepted when `AUTH_REQUIRED=true` |
-| SSE | `?token=` on stream URL | Passes Bearer token when `EventSource` cannot send headers |
+| SSE | Single-use ticket | `POST /queries` needs a sign-in and returns a query id that opens the stream once, so no token goes in the URL |
 
 ## Data sources
 
