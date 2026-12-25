@@ -7,7 +7,7 @@ Maps PRD functional requirements (FR-1 through FR-10) to implementation. Last up
 | FR-1 | UI lists configured data sources with status | **Done** | `GET /api/v1/data-sources`; Sources view (add, test, activate, remove, upload) |
 | FR-2 | Selecting a source triggers auth; on success schema loads | **Done** | `auth_required` sources require Keycloak JWT on activate; pending source resumed after PKCE (`useAuth`, `activateSource`) |
 | FR-3 | Visual / semantic builder or raw SQL against active source | **Done** | `POST /api/v1/query`, semantic builder, visual builder |
-| FR-4 | Results streamed to 3-D viewer (P95 ≤ 2s @ 50M rows) | **Partial** | SSE `POST /queries` + `GET /queries/:id/stream`, `?stream=true` on sync query; cube viewer live. Measured on 60M sales lines: P95 1.2 s with one user, 10.5 s with ten, so the target holds for one user only (see below) |
+| FR-4 | Results streamed to 3-D viewer (P95 ≤ 2s @ 50M rows) | **Done** for the benchmarked workload | SSE `POST /queries` + `GET /queries/:id/stream`, `?stream=true` on sync query; cube viewer live. On 60M sales lines with ten users slicing the same data, P95 is 0.2 s. Ten *different* cubes opened at the same moment still take up to 9.3 s (see below) |
 | FR-5 | All data-fetch ops audited | **Done** | `lib/store.ts` audit log, `GET /api/v1/audit` |
 | FR-6 | Central policy engine (OPA) | **Done** | `services/policy/policy.rego`, `OPA_ENABLED`, `evaluatePolicy` on query/schema/export/activate; `getMaskColumns` from OPA |
 | FR-7 | Export respects same constraints as source | **Done** | Export gated on admin + query policy on SQL |
@@ -17,17 +17,25 @@ Maps PRD functional requirements (FR-1 through FR-10) to implementation. Last up
 
 ### Query latency at 60M rows
 
-`npm -w apps/api run bench` generates the XL retail dataset (59.9M sales lines, 2.8 GB) and runs the cube's queries against it for 60 seconds, with the result cache bypassed. On an Apple M5 with 16 GB:
+`npm -w apps/api run bench` generates the XL retail dataset (59.9M sales lines, 2.8 GB) and sends it the cube's queries for 60 seconds, the way the API does. Each user pauses for a second between clicks. On an Apple M5 with 16 GB, P95:
 
-| Query | 1 user, P95 | 10 users, P95 |
+| Query | 1 user | 10 users |
 |---|---|---|
-| Cube, 3 dimensions | 1.3 s | 11.1 s |
-| Slice, 2 dimensions and a filter | 0.6 s | 8.1 s |
-| Monthly trend with a filter | 0.6 s | 10.5 s |
-| Breakdown, 1 dimension | 0.2 s | 7.2 s |
-| **All** | **1.2 s** | **10.5 s** |
+| Cube, 3 dimensions | 0.87 s | 0.09 s |
+| Slice, 2 dimensions and a filter | 0.86 s | under 1 ms |
+| Monthly trend with a filter | 1.01 s | 1.02 s |
+| Breakdown, 1 dimension | 0.18 s | 0.18 s |
+| **All** | **0.87 s** | **0.18 s** |
+| Ten different cubes at once, nothing cached | | 9.3 s |
 
-Each query already uses every core, so ten at once queue for the same CPU. Meeting 2 s with ten users would need pre-aggregated tables or more cores.
+Ten users do better than one because they share results: a scan is kept for 30 seconds (`CACHE_TTL_MS`), and over the minute the data was scanned six times in both runs.
+
+- **One scan answers many clicks.** A query that only filters, sorts or limits is answered from a summary grouped by every dimension it names (`apps/api/src/lib/rollup.ts`). Changing the slice doesn't read the sales table again.
+- **Scans take turns.** One scan uses every core. Ten at once took about 20 s each; in a queue the first finishes in under a second and the last in 9.3 s.
+
+**Where 2 s is still missed:** several people opening different cubes at the same moment. Each needs its own scan of about 0.9 s, so roughly the third in the queue already waits longer than 2 s. Averages and distinct counts are cached but not summarised, so each new slice of those is a scan. Summaries apply to DuckDB sources only.
+
+Without the summaries and the queue, and with no pause between clicks, ten users had a P95 of 10.5 s.
 
 ## Platform features (plan phases 1–8)
 
@@ -38,7 +46,7 @@ Each query already uses every core, so ten at once queue for the same CPU. Meeti
 | 3 | `@trace/shared-types`, semantic model | **Done** |
 | 4 | OPA policies + sidecar + API integration | **Done** |
 | 5 | Keycloak realm, PKCE web, JWT + API key auth | **Done** |
-| 6 | SSE streaming + token query param for EventSource | **Done** |
+| 6 | SSE streaming with single-use tickets for EventSource | **Done** |
 | 7 | `CubeViewer`, `pivot.ts`, drill-through, Vega fallback | **Done** |
 | 8 | WORKING/TESTING/pilot docs, `v0.1.0-mvp` tag | **Done** |
 
