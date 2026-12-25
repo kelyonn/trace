@@ -3,7 +3,9 @@ import os from "os";
 import path from "path";
 import { mkdtempSync, rmSync } from "fs";
 import { DuckDbConnector, closeDuckFile } from "../lib/connectors/connectors.js";
-import { buildAggregateSql, buildModel } from "../lib/automodel.js";
+import { buildAggregateSql, buildModel, type AggregateRequest } from "../lib/automodel.js";
+import { invalidateCache } from "../lib/cache.js";
+import { rollupFor, runAggregate } from "../lib/rollup.js";
 import { CATALOG, awaitGeneration, datasetPath, jobFor, readMeta, startGeneration } from "../lib/datasets/index.js";
 
 const SCALED_TABLE: Record<string, string> = { "retail-enterprise": "sales", "saas-metrics": "usage_events", "logistics-network": "shipments" };
@@ -89,6 +91,40 @@ describe.each(CATALOG.map((d) => [d.key, d] as const))("generated dataset %s", (
     const sql = buildAggregateSql(model, { dims: [model.dimensions.find((d) => d.kind === "category")!.key], measures: [model.measures[0].key], limit: 5 }, connector.dialect);
     const res = await connector.query(sql);
     expect(res.rows.length).toBeGreaterThan(0);
+  }, 60_000);
+
+  it("answers slices, sorts and totals from one rollup, matching the direct query", async () => {
+    const model = await buildModel(key, connector, {});
+    const { x, y, z, measure } = model.defaults;
+    const source = { id: `rollup-${key}`, role: "admin", connector };
+    const direct = async (req: AggregateRequest) => (await connector.query(buildAggregateSql(model, req, connector.dialect))).rows;
+    const member = String((await direct({ dims: [x], measures: ["count"] }))[0][0]);
+    const slice = [{ dim: x, value: member }];
+    // Text sorts the same in any order of rows; sums may differ in the last bits of a double.
+    const tidy = (rows: unknown[][]) => rows.map((r) => r.map((v) => (typeof v === "number" ? Number(v.toPrecision(12)) : v)));
+    const sorted = (rows: unknown[][]) => tidy(rows).map((r) => JSON.stringify(r)).sort();
+
+    const requests: AggregateRequest[] = [
+      { dims: [x, y, z], measures: [measure, "count"] },
+      { dims: [z, y], measures: ["count", measure], filters: slice },
+      { dims: [y], measures: [measure, "count"], filters: [...slice, { dim: z, value: "no such member" }] },
+      { dims: [], measures: [measure, "count"], filters: [...slice, { dim: y, value: "no such member" }] }
+    ];
+    for (const req of requests) {
+      const got = await runAggregate(source, model, req);
+      expect(sorted(got.rows)).toEqual(sorted(await direct(req)));
+    }
+    const top: AggregateRequest = { dims: [y], measures: [measure], order: { by: "measure", dir: "desc" }, limit: 3 };
+    expect(tidy((await runAggregate(source, model, top)).rows)).toEqual(tidy(await direct(top)));
+    const other = { dims: [y, z], measures: [measure, "count"], filters: [{ dim: x, value: "another" }] };
+    expect((await runAggregate(source, model, other)).scanned).toBeNull();
+
+    // Two users asking at once share one scan, and averages are never rolled up.
+    invalidateCache(source.id);
+    const both = await Promise.all([runAggregate(source, model, top), runAggregate(source, model, top)]);
+    expect(both.filter((r) => r.scanned)).toHaveLength(1);
+    const average = model.measures.find((m) => m.key.startsWith("avg:"))!.key;
+    expect(rollupFor(model, { dims: [y], measures: [average] })).toBeNull();
   }, 60_000);
 });
 

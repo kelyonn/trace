@@ -1,12 +1,12 @@
 import type { FastifyInstance } from "fastify";
 import { randomUUID } from "crypto";
-import { buildAggregateSql, type AggregateRequest } from "../lib/automodel.js";
+import { buildAggregateSql, type AggregateRequest, type AutoModel } from "../lib/automodel.js";
 import { getModel, invalidateModels } from "../lib/model-cache.js";
 import { activeConnector, activeSourceId } from "../lib/sources.js";
 import { evaluatePolicy } from "../lib/policy.js";
 import { addAudit } from "../lib/store.js";
 import { metrics } from "../lib/state.js";
-import { makeCacheKey, getCached, setCached } from "../lib/cache.js";
+import { runAggregate } from "../lib/rollup.js";
 
 /** Masked columns are not offered as dimensions to non-admin roles. */
 const hiddenFor = (role: string, maskColumns: string[]) => (role === "admin" ? [] : maskColumns);
@@ -63,8 +63,9 @@ export default async function modelRoutes(fastify: FastifyInstance): Promise<voi
       const { role, maskColumns } = request.trace;
       const sourceId = activeSourceId();
       let sql: string;
+      let model: AutoModel;
       try {
-        const model = await getModel({ fact: request.body.fact, hiddenColumns: hiddenFor(role, maskColumns) });
+        model = await getModel({ fact: request.body.fact, hiddenColumns: hiddenFor(role, maskColumns) });
         sql = buildAggregateSql(model, request.body, activeConnector().dialect);
       } catch (err) {
         return reply.status(400).send({ error: { code: "BAD_REQUEST", message: err instanceof Error ? err.message : String(err) } });
@@ -73,20 +74,18 @@ export default async function modelRoutes(fastify: FastifyInstance): Promise<voi
       const allowed = await evaluatePolicy({ role, action: "query", sql, generated: true });
       if (!allowed) return reply.status(403).send({ error: { code: "FORBIDDEN", message: "Query blocked by policy" } });
 
-      const key = makeCacheKey(sourceId, role, sql);
-      const cached = getCached(key);
-      if (cached) {
-        metrics.cacheHits += 1;
-        return { sql, columns: cached.columns, rows: cached.rows, durationMs: 0, cacheHit: true };
-      }
       const started = Date.now();
       try {
-        metrics.totalQueries += 1;
-        const result = await activeConnector().query(sql, 100000);
-        setCached(key, { columns: result.columns, rows: result.rows, rowCount: result.rows.length });
-        addAudit({ id: randomUUID(), action: "query", dataSourceId: sourceId, timestamp: new Date().toISOString(), detail: sql });
-        return { sql, columns: result.columns, rows: result.rows, durationMs: Date.now() - started, cacheHit: false };
+        const result = await runAggregate({ id: sourceId, role, connector: activeConnector() }, model, request.body);
+        if (result.scanned) {
+          metrics.totalQueries += 1;
+          addAudit({ id: randomUUID(), action: "query", dataSourceId: sourceId, timestamp: new Date().toISOString(), detail: result.scanned });
+        } else {
+          metrics.cacheHits += 1;
+        }
+        return { sql, columns: result.columns, rows: result.rows, durationMs: Date.now() - started, cacheHit: !result.scanned };
       } catch (err) {
+        metrics.totalQueries += 1;
         metrics.queryErrors += 1;
         return reply.status(502).send({
           error: { code: "QUERY_ERROR", message: "Aggregate query failed", details: err instanceof Error ? err.message : String(err) }

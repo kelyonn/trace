@@ -50,8 +50,8 @@ export const duckdbDialect: Dialect = {
   name: "duckdb",
   quote: dq,
   label: (e) => `COALESCE(CAST(${e} AS VARCHAR), '(none)')`,
-  year: (e) => `strftime(${e}, '%Y')`,
-  quarter: (e) => `(strftime(${e}, '%Y') || '-Q' || CAST(quarter(${e}) AS VARCHAR))`,
+  year: (e) => `year(${e})`,
+  quarter: (e) => `(year(${e}) || '-Q' || CAST(quarter(${e}) AS VARCHAR))`,
   month: (e) => `strftime(${e}, '%Y-%m')`,
   explain: (sql) => `EXPLAIN ${sql}`,
   sample: (t, cols, n) => `SELECT ${cols.join(", ")} FROM ${dq(t)} USING SAMPLE ${n} ROWS`
